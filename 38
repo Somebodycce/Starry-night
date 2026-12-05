@@ -1,0 +1,147 @@
+"""The Starry Night, revealed in numbers.
+
+Requires:  pip install pygame numpy pillow
+Run:       python starry_night_numbers.py [path/to/painting.png]
+Keys:      R restart | SPACE finish reveal | P compare with original
+           S save screenshot | ESC quit
+"""
+import os
+import sys
+
+import numpy as np
+import pygame
+from PIL import Image, ImageEnhance
+
+# --- Configuration ---
+HERE = os.path.dirname(os.path.abspath(__file__))
+IMAGE_PATH = os.path.join(HERE, "starry_night.png")
+
+WIDTH, HEIGHT = 1024, 808        # Same size and shape as the painting (no stretching)
+CELL_W, CELL_H = 6, 8            # One digit per cell: 171 x 101 digits
+FPS = 30
+REVEAL_SECONDS = 20.0            # Length of the reveal
+EASE_IN_POWER = 1.8              # Higher = slower start
+FADE_SECONDS = 0.8               # Fade-in time of each digit
+SHIMMER_CHANCE = 0.02            # Share of digits that change each frame
+UNDERPAINT = 0.72                # Colour behind digits (0 = black, 1 = solid painting)
+DIGIT_GAIN = 1.22                # Digit brightness relative to the painting
+DIGIT_LIFT = 18                  # Keeps digits visible in the dark cypress
+BG_COLOR = (6, 8, 14)
+
+COLS = -(-WIDTH // CELL_W)
+ROWS = -(-HEIGHT // CELL_H)
+
+# Built-in 5x7 digit font, so it looks identical on every computer
+FONT = [
+    "01110 10001 10011 10101 11001 10001 01110",
+    "00100 01100 00100 00100 00100 00100 01110",
+    "01110 10001 00001 00010 00100 01000 11111",
+    "11110 00001 00001 01110 00001 00001 11110",
+    "00010 00110 01010 10010 11111 00010 00010",
+    "11111 10000 11110 00001 00001 10001 01110",
+    "00110 01000 10000 11110 10001 10001 01110",
+    "11111 00001 00010 00100 01000 01000 01000",
+    "01110 10001 10001 01110 10001 10001 01110",
+    "01110 10001 10001 01111 00001 00010 01100",
+]
+
+
+def build_atlas() -> np.ndarray:
+    atlas = np.zeros((10, CELL_H, CELL_W), dtype=np.float32)
+    for d, pattern in enumerate(FONT):
+        bits = np.array([[int(b) for b in row] for row in pattern.split()], np.float32)
+        atlas[d, :7, :5] = bits
+    return atlas
+
+
+def load_painting(path: str) -> np.ndarray:
+    if not os.path.exists(path):
+        sys.exit(f"Painting not found: {path}\n"
+                 "Put starry_night.png next to this script, or pass the image path.")
+    img = Image.open(path).convert("RGB").resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
+    img = ImageEnhance.Sharpness(img).enhance(1.3)
+    img = ImageEnhance.Color(img).enhance(1.08)
+    return np.asarray(img, dtype=np.float32)
+
+
+class Reveal:
+    def __init__(self, painting: np.ndarray):
+        self.painting = painting
+        self.digit_col = np.clip(painting * DIGIT_GAIN + DIGIT_LIFT, 0, 255)
+        self.under_col = painting * UNDERPAINT
+        self.bg = np.array(BG_COLOR, np.float32)
+        self.atlas = build_atlas()
+        self.rng = np.random.default_rng()
+        self.reset()
+
+    def reset(self):
+        self.digits = self.rng.integers(0, 10, (ROWS, COLS))
+        # Moment (seconds) at which each cell appears: random order, slow start
+        order = self.rng.random((ROWS, COLS))
+        self.start = REVEAL_SECONDS * order ** (1.0 / EASE_IN_POWER)
+        self.time = 0.0
+
+    def finish(self):
+        self.time = REVEAL_SECONDS + FADE_SECONDS
+
+    @staticmethod
+    def expand(cells: np.ndarray) -> np.ndarray:
+        """Per-cell values -> per-pixel values."""
+        big = cells.repeat(CELL_H, axis=0).repeat(CELL_W, axis=1)
+        return big[:HEIGHT, :WIDTH]
+
+    def step(self, dt: float):
+        self.time += dt
+        change = self.rng.random((ROWS, COLS)) < SHIMMER_CHANCE
+        self.digits[change] = self.rng.integers(0, 10, int(change.sum()))
+
+    def frame(self) -> np.ndarray:
+        alpha = np.clip((self.time - self.start) / FADE_SECONDS, 0, 1).astype(np.float32)
+        alpha = self.expand(alpha)[..., None]
+        mask = self.atlas[self.digits].transpose(0, 2, 1, 3)
+        mask = mask.reshape(ROWS * CELL_H, COLS * CELL_W)[:HEIGHT, :WIDTH, None]
+        art = self.under_col + (self.digit_col - self.under_col) * mask
+        out = self.bg + (art - self.bg) * alpha
+        return out.astype(np.uint8)
+
+
+def main():
+    path = sys.argv[1] if len(sys.argv) > 1 else IMAGE_PATH
+    painting = load_painting(path)
+
+    pygame.init()
+    # SCALED shrinks the window to fit small screens while keeping proportions
+    screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.SCALED | pygame.RESIZABLE)
+    pygame.display.set_caption("The Starry Night - Number Reveal")
+    clock = pygame.time.Clock()
+    reveal = Reveal(painting)
+    show_original = False
+
+    running = True
+    while running:
+        dt = min(clock.tick(FPS) / 1000.0, 0.1)
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    running = False
+                elif event.key == pygame.K_r:
+                    reveal.reset()
+                elif event.key == pygame.K_SPACE:
+                    reveal.finish()
+                elif event.key == pygame.K_p:
+                    show_original = not show_original
+                elif event.key == pygame.K_s:
+                    pygame.image.save(screen, os.path.join(HERE, "screenshot.png"))
+
+        reveal.step(dt)
+        pixels = painting.astype(np.uint8) if show_original else reveal.frame()
+        pygame.surfarray.blit_array(screen, pixels.swapaxes(0, 1))
+        pygame.display.flip()
+
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main()
